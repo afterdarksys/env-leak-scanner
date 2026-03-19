@@ -2,8 +2,11 @@
 
 import re
 import os
+import math
+import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from typing import List, Dict, Optional, Set
+from typing import List, Dict, Optional, Set, Tuple, Any
 from pathlib import Path
 
 
@@ -37,6 +40,18 @@ class ScanResult:
         """Calculate overall severity score."""
         return (self.high_severity_count * 10) + (self.medium_severity_count * 5) + (self.low_severity_count * 1)
 
+    def get_summary(self) -> Dict[str, Any]:
+        """Get a summary of scan results."""
+        return {
+            'total_files': self.total_files_scanned,
+            'total_secrets': len(self.secrets_found),
+            'high_severity': self.high_severity_count,
+            'medium_severity': self.medium_severity_count,
+            'low_severity': self.low_severity_count,
+            'severity_score': self.severity_score,
+            'status': 'CRITICAL' if self.high_severity_count > 0 else 'WARNING' if len(self.secrets_found) > 0 else 'SAFE'
+        }
+
 
 class SecretScanner:
     """Scanner for detecting exposed secrets and credentials in code."""
@@ -54,19 +69,59 @@ class SecretScanner:
             'recommendation': 'Move AWS credentials to ~/.aws/credentials or use IAM roles'
         },
         'GitHub Token': {
-            'pattern': r'(?:github|GITHUB|Github)[\w_-]*(?:token|TOKEN|Token)[\w_-]*[\'"\s]*[:=]\s*[\'"]?(ghp_[a-zA-Z0-9]{36})[\'"]?',
+            'pattern': r'(?:ghp|gho|ghu|ghs|ghr)_[a-zA-Z0-9]{36}|github_pat_[a-zA-Z0-9]{22}_[a-zA-Z0-9]{59}',
             'severity': 'high',
             'recommendation': 'Use GitHub Actions secrets or environment variables'
         },
         'Generic API Key': {
-            'pattern': r'(?:api|API)[\w_-]*(?:key|KEY|Key)[\w_-]*[\'"\s]*[:=]\s*[\'"]?([a-zA-Z0-9_\-]{20,})[\'"]?',
+            'pattern': r'(?:api|API)[\w_-]*(?:key|KEY|Key)[\w_-]*[\'"\s]*[:=]\s*[\'"]?([a-zA-Z0-9_\-\.]{20,})[\'"]?',
             'severity': 'medium',
             'recommendation': 'Store API keys in environment variables or secret management system'
         },
         'Private Key': {
-            'pattern': r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----',
+            'pattern': r'-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----',
             'severity': 'high',
             'recommendation': 'Never commit private keys. Use SSH agent or secret management'
+        },
+        'Stripe Live Standard Key': {
+            'pattern': r'sk_live_[0-9a-zA-Z]{24}',
+            'severity': 'high',
+            'recommendation': 'Use Stripe secret management'
+        },
+        'Stripe Restricted Key': {
+            'pattern': r'rk_live_[0-9a-zA-Z]{24}',
+            'severity': 'high',
+            'recommendation': 'Use Stripe secret management'
+        },
+        'Twilio API Key': {
+            'pattern': r'SK[0-9a-fA-F]{32}',
+            'severity': 'high',
+            'recommendation': 'Use Twilio environment variables'
+        },
+        'Google GCP API Key': {
+            'pattern': r'AIza[0-9A-Za-z\-_]{35}',
+            'severity': 'high',
+            'recommendation': 'Secure GCP keys via Secret Manager'
+        },
+        'OpenAI API Key': {
+            'pattern': r'sk-(?:proj-)?[a-zA-Z0-9_-]{32,}',
+            'severity': 'high',
+            'recommendation': 'Use OpenAI environment variables'
+        },
+        'Anthropic API Key': {
+            'pattern': r'sk-ant-api03-[a-zA-Z0-9_-]{70,}',
+            'severity': 'high',
+            'recommendation': 'Use Anthropic environment variables'
+        },
+        'OpenRouter API Key': {
+            'pattern': r'sk-or-v1-[a-zA-Z0-9]{64,}',
+            'severity': 'high',
+            'recommendation': 'Use OpenRouter environment variables'
+        },
+        'Fal.ai API Key': {
+            'pattern': r'(?:fal|Fal)[\._]?ai[\w_-]*(?:key|TOKEN|Token)[\w_-]*[\'"\s]*[:=]\s*[\'"]?([a-zA-Z0-9_\-\.]{20,})[\'"]?',
+            'severity': 'high',
+            'recommendation': 'Move Fal.ai secrets to environment variables'
         },
         'Password in Code': {
             'pattern': r'(?:password|PASSWORD|Password)[\w_-]*[\'"\s]*[:=]\s*[\'"]([^\'"]{4,})[\'"]',
@@ -124,9 +179,16 @@ class SecretScanner:
         r'\.pdf$',
     ]
 
-    def __init__(self, ignore_patterns: Optional[List[str]] = None):
-        """Initialize scanner with optional custom ignore patterns."""
+    def __init__(self, ignore_patterns: Optional[List[str]] = None, extensions: Optional[List[str]] = None, use_entropy: bool = True):
+        """Initialize scanner with optional custom ignore patterns and file extensions."""
         self.ignore_patterns = self.IGNORE_PATTERNS + (ignore_patterns or [])
+        self.extensions = extensions or []
+        self.use_entropy = use_entropy
+        
+        # High entropy base64 assignment regex (e.g. api_key = "aow8dh20ndH08dH_..." len >= 16)
+        # Used if use_entropy is True
+        self.entropy_regex = re.compile(r'(?:key|secret|token|pass|credential)[\w_-]*\s*[:=]\s*[\'"]([A-Za-z0-9/+=_]{16,64})[\'"]', re.IGNORECASE)
+
         self.compiled_patterns = {
             name: re.compile(info['pattern'], re.IGNORECASE)
             for name, info in self.SECRET_PATTERNS.items()
@@ -139,6 +201,16 @@ class SecretScanner:
                 return True
         return False
 
+    def _shannon_entropy(self, data: str) -> float:
+        """Calculate the Shannon entropy of a string."""
+        if not data:
+            return 0
+        entropy = 0
+        for x in set(data):
+            p_x = float(data.count(x)) / len(data)
+            entropy += - p_x * math.log(p_x, 2)
+        return entropy
+
     def scan_file(self, file_path: Path) -> List[SecretMatch]:
         """Scan a single file for secrets."""
         secrets = []
@@ -146,7 +218,12 @@ class SecretScanner:
         try:
             with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
                 for line_num, line in enumerate(f, 1):
+                    line_stripped = line.strip()
+                    if not line_stripped or len(line_stripped) > 500:
+                        continue # Skip very long lines or empty ones to speed up
+
                     # Check each pattern
+                    matched = False
                     for secret_type, pattern_info in self.SECRET_PATTERNS.items():
                         pattern = self.compiled_patterns[secret_type]
                         if pattern.search(line):
@@ -154,10 +231,28 @@ class SecretScanner:
                                 secret_type=secret_type,
                                 file_path=str(file_path),
                                 line_number=line_num,
-                                line_content=line.strip(),
+                                line_content=line_stripped,
                                 severity=pattern_info['severity'],
                                 recommendation=pattern_info['recommendation']
                             ))
+                            matched = True
+                            break # Only record one type of secret per line usually
+
+                    if not matched and self.use_entropy:
+                        entropy_match = self.entropy_regex.search(line)
+                        if entropy_match:
+                            candidate = entropy_match.group(1)
+                            # Typical random 16+ string entropy is > 4.2
+                            if self._shannon_entropy(candidate) > 4.3:
+                                secrets.append(SecretMatch(
+                                    secret_type="High Entropy String (Potential Secret)",
+                                    file_path=str(file_path),
+                                    line_number=line_num,
+                                    line_content=line_stripped,
+                                    severity="medium",
+                                    recommendation="Verify if this generated string is a credential. If so, move to secrets manager."
+                                ))
+
         except Exception:
             # Skip files that can't be read
             pass
@@ -165,7 +260,7 @@ class SecretScanner:
         return secrets
 
     def scan_directory(self, directory: str, recursive: bool = True) -> ScanResult:
-        """Scan a directory for secrets."""
+        """Scan a directory for secrets, using concurrent processing."""
         secrets_found = []
         files_scanned = 0
 
@@ -176,6 +271,7 @@ class SecretScanner:
         else:
             files = directory_path.glob('*')
 
+        scan_targets = []
         for file_path in files:
             if not file_path.is_file():
                 continue
@@ -183,9 +279,22 @@ class SecretScanner:
             if self.should_ignore(str(file_path)):
                 continue
 
-            files_scanned += 1
-            file_secrets = self.scan_file(file_path)
-            secrets_found.extend(file_secrets)
+            if self.extensions and file_path.suffix.lstrip('.') not in self.extensions:
+                continue
+
+            scan_targets.append(file_path)
+
+        # ThreadPoolExecutor for IO bound task
+        with ThreadPoolExecutor(max_workers=os.cpu_count() * 2) as executor:
+            future_to_file = {executor.submit(self.scan_file, fp): fp for fp in scan_targets}
+            for future in as_completed(future_to_file):
+                fp = future_to_file[future]
+                try:
+                    file_secrets = future.result()
+                    secrets_found.extend(file_secrets)
+                    files_scanned += 1
+                except Exception as exc:
+                    pass
 
         # Count by severity
         high_count = sum(1 for s in secrets_found if s.severity == 'high')
@@ -200,14 +309,72 @@ class SecretScanner:
             low_severity_count=low_count
         )
 
-    def get_summary(self, result: ScanResult) -> Dict[str, any]:
-        """Get a summary of scan results."""
-        return {
-            'total_files': result.total_files_scanned,
-            'total_secrets': len(result.secrets_found),
-            'high_severity': result.high_severity_count,
-            'medium_severity': result.medium_severity_count,
-            'low_severity': result.low_severity_count,
-            'severity_score': result.severity_score,
-            'status': 'CRITICAL' if result.high_severity_count > 0 else 'WARNING' if len(result.secrets_found) > 0 else 'SAFE'
-        }
+    def scan_staged_files(self, directory: str) -> ScanResult:
+        """Scan only git staged files."""
+        secrets_found = []
+        files_scanned = 0
+
+        try:
+            # Get staged files
+            result = subprocess.run(
+                ["git", "diff", "--cached", "--name-only"],
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                check=True
+            )
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            # Not a git repo or git not installed
+            return ScanResult(0, [], 0, 0, 0)
+
+        staged_files = result.stdout.strip().split('\n')
+        scan_targets = []
+        
+        for f in staged_files:
+            if not f:
+                continue
+            
+            file_path = Path(directory) / f
+            if not file_path.is_file() or self.should_ignore(str(file_path)):
+                continue
+            
+            if self.extensions and file_path.suffix.lstrip('.') not in self.extensions:
+                continue
+            
+            scan_targets.append(file_path)
+
+        for file_path in scan_targets:
+            files_scanned += 1
+            file_secrets = self.scan_file(file_path)
+            secrets_found.extend(file_secrets)
+
+        high_count = sum(1 for s in secrets_found if s.severity == 'high')
+        medium_count = sum(1 for s in secrets_found if s.severity == 'medium')
+        low_count = sum(1 for s in secrets_found if s.severity == 'low')
+
+        return ScanResult(
+            total_files_scanned=files_scanned,
+            secrets_found=secrets_found,
+            high_severity_count=high_count,
+            medium_severity_count=medium_count,
+            low_severity_count=low_count
+        )
+
+    def scan_environment(self) -> List[SecretMatch]:
+        """Scan os.environ for typical leaked secrets."""
+        secrets = []
+        for env_key, env_val in os.environ.items():
+            for secret_type, pattern_info in self.SECRET_PATTERNS.items():
+                pattern = self.compiled_patterns[secret_type]
+                # Check both the key name (e.g. AWS_SECRET_KEY=something_short) or the value directly
+                # To reduce false positives on key names, we primarily look for the pattern in the value.
+                if pattern.search(env_val) or (pattern.search(f"{env_key}={env_val}")):
+                    secrets.append(SecretMatch(
+                        secret_type=secret_type,
+                        file_path="os.environ",
+                        line_number=0,
+                        line_content=f"{env_key}=***",
+                        severity=pattern_info['severity'],
+                        recommendation="Remove hardcoded secret from runtime environment variables"
+                    ))
+        return secrets

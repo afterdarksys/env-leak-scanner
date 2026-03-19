@@ -1,0 +1,12 @@
+{
+  "summary": {
+    "total_files": 8,
+    "total_secrets": 0,
+    "high_severity": 0,
+    "medium_severity": 0,
+    "low_severity": 0,
+    "severity_score": 0,
+    "status": "SAFE"
+  },
+  "secrets": []
+}

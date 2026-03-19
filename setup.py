@@ -37,11 +37,13 @@ setup(
     python_requires=">=3.8",
     install_requires=[
         "rich>=13.0.0",
+        "tomli-w>=1.0.0",
     ],
     entry_points={
         "console_scripts": [
             "env-scan=env_leak_scanner.cli:main",
             "leak-scan=env_leak_scanner.cli:main",
+            "env-leak-scanner=env_leak_scanner.cli:main",
         ],
     },
     keywords=["security", "secrets", "scanning", "environment", "leak", "credentials", "devops"],
