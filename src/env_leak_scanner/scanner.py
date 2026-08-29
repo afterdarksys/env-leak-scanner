@@ -1,12 +1,12 @@
 """Core scanning functionality for detecting exposed secrets and environment variables."""
 
-import re
 import os
 import math
+import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from typing import List, Dict, Optional, Set, Tuple, Any
+from typing import Any, Dict, Iterable, List, Optional
 from pathlib import Path
 
 
@@ -211,53 +211,69 @@ class SecretScanner:
             entropy += - p_x * math.log(p_x, 2)
         return entropy
 
-    def scan_file(self, file_path: Path) -> List[SecretMatch]:
-        """Scan a single file for secrets."""
+    @staticmethod
+    def _redact_match(line: str, match: re.Match) -> str:
+        """Redact the credential portion of a matched line.
+
+        Patterns with a capture group use that group for the sensitive value.
+        Token-only patterns redact the complete match. This keeps findings useful
+        without echoing credentials into terminals or machine-readable reports.
+        """
+        sensitive_span = next(
+            (match.span(index) for index in range(1, len(match.groups()) + 1) if match.group(index) is not None),
+            match.span(0),
+        )
+        start, end = sensitive_span
+        return f"{line[:start]}***REDACTED***{line[end:]}".strip()
+
+    def _scan_lines(self, lines: Iterable[str], file_path: str) -> List[SecretMatch]:
+        """Scan text lines and return findings with sensitive values redacted."""
         secrets = []
 
-        try:
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                for line_num, line in enumerate(f, 1):
-                    line_stripped = line.strip()
-                    if not line_stripped or len(line_stripped) > 500:
-                        continue # Skip very long lines or empty ones to speed up
+        for line_num, line in enumerate(lines, 1):
+            line_stripped = line.strip()
+            if not line_stripped or len(line_stripped) > 500:
+                continue
 
-                    # Check each pattern
-                    matched = False
-                    for secret_type, pattern_info in self.SECRET_PATTERNS.items():
-                        pattern = self.compiled_patterns[secret_type]
-                        if pattern.search(line):
-                            secrets.append(SecretMatch(
-                                secret_type=secret_type,
-                                file_path=str(file_path),
-                                line_number=line_num,
-                                line_content=line_stripped,
-                                severity=pattern_info['severity'],
-                                recommendation=pattern_info['recommendation']
-                            ))
-                            matched = True
-                            break # Only record one type of secret per line usually
+            matched = False
+            for secret_type, pattern_info in self.SECRET_PATTERNS.items():
+                match = self.compiled_patterns[secret_type].search(line)
+                if match:
+                    secrets.append(SecretMatch(
+                        secret_type=secret_type,
+                        file_path=file_path,
+                        line_number=line_num,
+                        line_content=self._redact_match(line, match),
+                        severity=pattern_info['severity'],
+                        recommendation=pattern_info['recommendation']
+                    ))
+                    matched = True
+                    break
 
-                    if not matched and self.use_entropy:
-                        entropy_match = self.entropy_regex.search(line)
-                        if entropy_match:
-                            candidate = entropy_match.group(1)
-                            # Typical random 16+ string entropy is > 4.2
-                            if self._shannon_entropy(candidate) > 4.3:
-                                secrets.append(SecretMatch(
-                                    secret_type="High Entropy String (Potential Secret)",
-                                    file_path=str(file_path),
-                                    line_number=line_num,
-                                    line_content=line_stripped,
-                                    severity="medium",
-                                    recommendation="Verify if this generated string is a credential. If so, move to secrets manager."
-                                ))
-
-        except Exception:
-            # Skip files that can't be read
-            pass
+            if not matched and self.use_entropy:
+                entropy_match = self.entropy_regex.search(line)
+                if entropy_match:
+                    candidate = entropy_match.group(1)
+                    if self._shannon_entropy(candidate) > 4.3:
+                        secrets.append(SecretMatch(
+                            "High Entropy String (Potential Secret)",
+                            file_path,
+                            line_num,
+                            self._redact_match(line, entropy_match),
+                            "medium",
+                            "Verify if this generated string is a credential. If so, move to secrets manager."
+                        ))
 
         return secrets
+
+    def scan_file(self, file_path: Path) -> List[SecretMatch]:
+        """Scan a single file for secrets."""
+        try:
+            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                return self._scan_lines(f, str(file_path))
+        except (OSError, UnicodeError):
+            # Skip files that can't be read
+            return []
 
     def scan_directory(self, directory: str, recursive: bool = True) -> ScanResult:
         """Scan a directory for secrets, using concurrent processing."""
@@ -285,7 +301,7 @@ class SecretScanner:
             scan_targets.append(file_path)
 
         # ThreadPoolExecutor for IO bound task
-        with ThreadPoolExecutor(max_workers=os.cpu_count() * 2) as executor:
+        with ThreadPoolExecutor(max_workers=(os.cpu_count() or 1) * 2) as executor:
             future_to_file = {executor.submit(self.scan_file, fp): fp for fp in scan_targets}
             for future in as_completed(future_to_file):
                 fp = future_to_file[future]
@@ -293,8 +309,10 @@ class SecretScanner:
                     file_secrets = future.result()
                     secrets_found.extend(file_secrets)
                     files_scanned += 1
-                except Exception as exc:
+                except Exception:
                     pass
+
+        secrets_found.sort(key=lambda finding: (finding.file_path, finding.line_number, finding.secret_type))
 
         # Count by severity
         high_count = sum(1 for s in secrets_found if s.severity == 'high')
@@ -310,14 +328,21 @@ class SecretScanner:
         )
 
     def scan_staged_files(self, directory: str) -> ScanResult:
-        """Scan only git staged files."""
+        """Scan file contents from the Git index, not the working tree."""
         secrets_found = []
         files_scanned = 0
 
         try:
-            # Get staged files
+            repo_result = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                check=True
+            )
+            repo_root = Path(repo_result.stdout.strip())
             result = subprocess.run(
-                ["git", "diff", "--cached", "--name-only"],
+                ["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"],
                 cwd=directory,
                 capture_output=True,
                 text=True,
@@ -327,26 +352,33 @@ class SecretScanner:
             # Not a git repo or git not installed
             return ScanResult(0, [], 0, 0, 0)
 
-        staged_files = result.stdout.strip().split('\n')
-        scan_targets = []
-        
-        for f in staged_files:
-            if not f:
-                continue
-            
-            file_path = Path(directory) / f
-            if not file_path.is_file() or self.should_ignore(str(file_path)):
-                continue
-            
-            if self.extensions and file_path.suffix.lstrip('.') not in self.extensions:
-                continue
-            
-            scan_targets.append(file_path)
+        staged_files = result.stdout.split('\0')
 
-        for file_path in scan_targets:
+        for staged_path in staged_files:
+            if not staged_path:
+                continue
+
+            display_path = repo_root / staged_path
+            if self.should_ignore(str(display_path)):
+                continue
+
+            if self.extensions and display_path.suffix.lstrip('.') not in self.extensions:
+                continue
+
+            try:
+                blob = subprocess.run(
+                    ["git", "show", f":{staged_path}"],
+                    cwd=repo_root,
+                    capture_output=True,
+                    check=True
+                ).stdout.decode('utf-8', errors='ignore')
+            except (subprocess.CalledProcessError, OSError):
+                continue
+
             files_scanned += 1
-            file_secrets = self.scan_file(file_path)
-            secrets_found.extend(file_secrets)
+            secrets_found.extend(self._scan_lines(blob.splitlines(keepends=True), str(display_path)))
+
+        secrets_found.sort(key=lambda finding: (finding.file_path, finding.line_number, finding.secret_type))
 
         high_count = sum(1 for s in secrets_found if s.severity == 'high')
         medium_count = sum(1 for s in secrets_found if s.severity == 'medium')

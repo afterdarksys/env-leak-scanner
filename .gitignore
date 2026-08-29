@@ -40,8 +40,32 @@ Thumbs.db
 # Testing
 .pytest_cache/
 .coverage
+.coverage.*
+coverage.xml
 htmlcov/
 .tox/
+.nox/
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
+.pyright/
+
+# Local environment and runtime artifacts
+.env
+.env.*
+!.env.example
+*.log
+
+# Local AI and agent tooling
+.claude/
+.omc/
+.codex/
+.agents/
+.cursor/
+.continue/
+.gemini/
+.aider*
+.code-review-graph/
 
 # Distribution
 *.tar.gz

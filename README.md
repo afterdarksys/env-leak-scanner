@@ -14,6 +14,10 @@ Prevent security breaches by detecting hardcoded API keys, passwords, tokens, an
 - Detects 12+ types of common secrets (AWS keys, GitHub tokens, API keys, passwords, etc.)
 - Beautiful terminal output with severity levels
 - Detailed recommendations for each finding
+- Secret-safe output that redacts credential values in terminal and report output
+- Git-index scanning for reliable pre-commit checks (`--staged`)
+- JSON and TOML reports for CI/CD pipelines
+- Optional entropy detection for unknown credential formats
 - Zero configuration needed
 - CI/CD integration ready
 - Exit codes for automation (0=safe, 1=warning, 2=critical)
@@ -44,6 +48,16 @@ env-scan . --no-details
 ### Scan without recursion
 ```bash
 env-scan . --no-recursive
+```
+
+### Scan exactly what is staged for commit
+```bash
+env-scan . --staged
+```
+
+### Generate a machine-readable report
+```bash
+env-scan . --format json --report scan-report.json
 ```
 
 ## What It Detects
